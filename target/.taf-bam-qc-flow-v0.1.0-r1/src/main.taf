@@ -1,0 +1,513 @@
+ARGS
+<(--samples)samples>
+<(--bam)bam>
+<(--index)index>
+<(--sample)sample>
+<(--regions-bed)regions-bed>
+<!(--outdir/-o)outdir>
+<(--threads/-t)threads>
+  1
+
+RUN
+<taffish>
+set -eu
+
+# Static anchors let `taf build` sync [dependencies]. Runtime sample paths are
+# data-driven, so real work below calls the same exact versioned wrappers.
+if false; then
+    [[taf: taf-samtools-v1.23.1-r1 samtools --version]]
+    [[taf: taf-mosdepth-v0.3.14-r1 mosdepth --version]]
+    [[taf: taf-multiqc-v1.35-r2 multiqc --version]]
+fi
+
+FLOW_NAME="bam-qc-flow"
+FLOW_VERSION="0.1.0-r1"
+
+SAMTOOLS_CMD="taf-samtools-v1.23.1-r1"
+MOSDEPTH_CMD="taf-mosdepth-v0.3.14-r1"
+MULTIQC_CMD="taf-multiqc-v1.35-r2"
+
+samples_arg="::samples::"
+bam_arg="::bam::"
+index_arg="::index::"
+sample_arg="::sample::"
+regions_bed_arg="::regions-bed::"
+outdir="::outdir::"
+threads="::threads::"
+keep_intermediate_arg="::!(--keep-intermediate)keep-intermediate?::"
+
+keep_intermediate_flag="false"
+[ "$keep_intermediate_arg" = "T" ] && keep_intermediate_flag="true"
+
+flow_log=""
+
+fail() {
+    printf 'bam-qc-flow: %s\n' "$*" >&2
+    if [ -n "$flow_log" ]; then
+        printf 'bam-qc-flow: %s\n' "$*" >> "$flow_log"
+    fi
+    exit 2
+}
+
+log() {
+    ts=$(date '+%Y-%m-%dT%H:%M:%S%z')
+    printf '%s %s\n' "$ts" "$*" >&2
+    printf '%s %s\n' "$ts" "$*" >> "$flow_log"
+}
+
+sq() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+}
+
+json_string() {
+    printf '%s' "$1" | awk '
+        BEGIN {
+            ORS = ""
+            bs = sprintf("%c", 92)
+            dq = sprintf("%c", 34)
+            tabc = sprintf("%c", 9)
+            cr = sprintf("%c", 13)
+            printf dq
+        }
+        {
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == bs) {
+                    printf "%s%s", bs, bs
+                } else if (c == dq) {
+                    printf "%s%s", bs, dq
+                } else if (c == tabc) {
+                    printf "%st", bs
+                } else if (c == cr) {
+                    printf "%sr", bs
+                } else {
+                    printf "%s", c
+                }
+            }
+        }
+        END {
+            printf dq
+        }
+    '
+}
+
+resolve_path() {
+    path_value="$1"
+    base_dir="$2"
+    case "$path_value" in
+        /*) printf '%s\n' "$path_value" ;;
+        *) printf '%s\n' "$base_dir/$path_value" ;;
+    esac
+}
+
+valid_sample_id() {
+    case "$1" in
+        ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-]*)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+infer_index() {
+    bam_path="$1"
+    explicit_index="$2"
+    if [ -n "$explicit_index" ]; then
+        [ -r "$explicit_index" ] || fail "index file is not readable: $explicit_index"
+        printf '%s\n' "$explicit_index"
+        return
+    fi
+
+    bam_root="$bam_path"
+    case "$bam_root" in
+        *.bam) bam_root=${bam_root%.bam} ;;
+    esac
+
+    for candidate in "$bam_path.bai" "$bam_root.bai" "$bam_path.csi" "$bam_root.csi"; do
+        if [ -r "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return
+        fi
+    done
+
+    fail "missing BAM index for $bam_path; provide index column or --index."
+}
+
+run_cmd() {
+    step_name="$1"
+    cmd="$2"
+    step_log="$logs_steps_dir/$step_name.log"
+    log "START $step_name"
+    printf '%s\n' "$cmd" >> "$commands_file"
+    if sh -c "$cmd" </dev/null >> "$step_log" 2>&1; then
+        log "DONE  $step_name"
+    else
+        status=$?
+        log "FAIL  $step_name exit=$status log=$step_log"
+        exit "$status"
+    fi
+}
+
+case "$threads" in
+    ''|*[!0123456789]*)
+        fail "--threads must be a positive integer, got '$threads'."
+        ;;
+esac
+[ "$threads" -ge 1 ] || fail "--threads must be at least 1."
+
+if [ -n "$samples_arg" ]; then
+    if [ -n "$bam_arg" ] || [ -n "$index_arg" ] || [ -n "$sample_arg" ]; then
+        fail "use either --samples or --bam/--index/--sample, not both."
+    fi
+else
+    [ -n "$bam_arg" ] || fail "provide --samples or --bam."
+    [ -n "$sample_arg" ] || fail "--sample is required when --bam is used."
+fi
+
+[ -n "$outdir" ] || fail "--outdir is required."
+if [ -e "$outdir" ]; then
+    fail "--outdir already exists: $outdir"
+fi
+
+for core_cmd in awk sed date dirname mkdir chmod ln sh; do
+    command -v "$core_cmd" >/dev/null 2>&1 || fail "required shell/coreutils command not found: $core_cmd"
+done
+
+for dep_cmd in "$SAMTOOLS_CMD" "$MOSDEPTH_CMD" "$MULTIQC_CMD"; do
+    command -v "$dep_cmd" >/dev/null 2>&1 || fail "required TAFFISH dependency not found in PATH: $dep_cmd"
+done
+
+inputs_dir="$outdir/00_inputs"
+logs_dir="$outdir/01_logs"
+logs_steps_dir="$logs_dir/steps"
+intermediate_dir="$outdir/02_intermediate"
+results_dir="$outdir/03_results"
+reports_dir="$outdir/04_reports"
+samtools_dir="$results_dir/samtools"
+quickcheck_dir="$samtools_dir/quickcheck"
+flagstat_dir="$samtools_dir/flagstat"
+stats_dir="$samtools_dir/stats"
+idxstats_dir="$samtools_dir/idxstats"
+coverage_dir="$samtools_dir/coverage"
+mosdepth_dir="$results_dir/mosdepth"
+mosdepth_genome_dir="$mosdepth_dir/genome"
+mosdepth_regions_dir="$mosdepth_dir/regions"
+bam_links_dir="$intermediate_dir/bam_links"
+
+mkdir -p \
+    "$inputs_dir" \
+    "$logs_steps_dir" \
+    "$intermediate_dir" \
+    "$quickcheck_dir" \
+    "$flagstat_dir" \
+    "$stats_dir" \
+    "$idxstats_dir" \
+    "$coverage_dir" \
+    "$mosdepth_genome_dir" \
+    "$mosdepth_regions_dir" \
+    "$reports_dir" \
+    "$bam_links_dir"
+
+flow_log="$logs_dir/flow.log"
+commands_file="$reports_dir/commands.sh"
+versions_file="$reports_dir/versions.tsv"
+methods_file="$reports_dir/methods.txt"
+summary_file="$reports_dir/flow_summary.tsv"
+manifest_file="$outdir/run.manifest.json"
+raw_samples="$intermediate_dir/samples.raw.tsv"
+normalized_samples="$inputs_dir/samples.normalized.tsv"
+input_files="$inputs_dir/input_files.tsv"
+
+started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+printf '%s\n' "bam-qc-flow $FLOW_VERSION" > "$flow_log"
+
+{
+    printf '#!/bin/sh\n'
+    printf 'set -eu\n\n'
+    printf '# Generated by %s %s at %s\n' "$FLOW_NAME" "$FLOW_VERSION" "$started_at"
+    printf '# Re-run from a shell with the same input paths and TAFFISH dependency commands in PATH.\n\n'
+} > "$commands_file"
+chmod +x "$commands_file"
+
+{
+    printf 'tool\tversion\tsource\n'
+    printf 'bam-qc-flow\t0.1.0-r1\ttaffish flow\n'
+    printf 'taf-samtools\t1.23.1-r1\ttaffish dependency\n'
+    printf 'taf-mosdepth\t0.3.14-r1\ttaffish dependency\n'
+    printf 'taf-multiqc\t1.35-r2\ttaffish dependency\n'
+} > "$versions_file"
+
+log "initializing output directory: $outdir"
+
+if [ -n "$regions_bed_arg" ]; then
+    cwd=$(pwd)
+    regions_bed_path=$(resolve_path "$regions_bed_arg" "$cwd")
+    [ -r "$regions_bed_path" ] || fail "--regions-bed is not readable: $regions_bed_path"
+else
+    regions_bed_path=""
+fi
+
+if [ -n "$samples_arg" ]; then
+    [ -r "$samples_arg" ] || fail "--samples is not readable: $samples_arg"
+    samples_dir=$(dirname "$samples_arg")
+    samples_base=$(CDPATH= cd "$samples_dir" && pwd) || fail "cannot resolve samples.tsv directory: $samples_dir"
+
+    awk -F '\t' -v base="$samples_base" -v out="$raw_samples" '
+        function die(msg) {
+            print "bam-qc-flow: " msg > "/dev/stderr"
+            exit 2
+        }
+        function is_safe_id(s) {
+            return s ~ /^[A-Za-z0-9_.-]+$/
+        }
+        function resolve(p) {
+            if (p == "") return ""
+            if (p ~ /^\//) return p
+            return base "/" p
+        }
+        BEGIN {
+            print "sample_id\tbam\tindex" > out
+        }
+        {
+            for (i = 1; i <= NF; i++) sub(/\r$/, "", $i)
+        }
+        NR == 1 {
+            if ($1 != "sample_id" || $2 != "bam" || $3 != "index") {
+                die("samples header must be: sample_id<TAB>bam<TAB>index")
+            }
+            next
+        }
+        NF == 0 || ($1 == "" && $2 == "" && $3 == "") {
+            next
+        }
+        {
+            if (NF < 2 || NF > 3) {
+                die("line " NR " must contain sample_id, bam, and optional index")
+            }
+            sid = $1
+            bam = $2
+            idx = $3
+            if (!is_safe_id(sid)) {
+                die("line " NR " has unsafe sample_id: " sid)
+            }
+            if (sid in seen) {
+                die("duplicate sample_id: " sid)
+            }
+            if (bam == "") {
+                die("line " NR " has empty bam")
+            }
+            seen[sid] = 1
+            print sid "\t" resolve(bam) "\t" resolve(idx) >> out
+            count++
+        }
+        END {
+            if (NR == 0) die("samples table is empty")
+            if (count < 1) die("samples table has no sample rows")
+            close(out)
+        }
+    ' "$samples_arg" || exit $?
+else
+    valid_sample_id "$sample_arg" || fail "--sample contains unsafe characters: $sample_arg"
+    cwd=$(pwd)
+    bam_path=$(resolve_path "$bam_arg" "$cwd")
+    index_path=""
+    if [ -n "$index_arg" ]; then
+        index_path=$(resolve_path "$index_arg" "$cwd")
+    fi
+    {
+        printf 'sample_id\tbam\tindex\n'
+        printf '%s\t%s\t%s\n' "$sample_arg" "$bam_path" "$index_path"
+    } > "$raw_samples"
+fi
+
+{
+    printf 'sample_id\tbam\tindex\tlocal_bam\tlocal_index\n'
+} > "$normalized_samples"
+{
+    printf 'sample_id\trole\tpath\n'
+} > "$input_files"
+
+tab=$(printf '\t')
+line_no=0
+while IFS="$tab" read -r sid bam_path index_path || [ -n "$sid" ]; do
+    line_no=$((line_no + 1))
+    [ "$line_no" -eq 1 ] && continue
+    [ -r "$bam_path" ] || fail "BAM is not readable for $sid: $bam_path"
+    index_path=$(infer_index "$bam_path" "$index_path")
+
+    sample_link_dir="$bam_links_dir/$sid"
+    mkdir -p "$sample_link_dir"
+    local_bam="$sample_link_dir/$sid.bam"
+    local_index="$local_bam.bai"
+    case "$index_path" in
+        *.csi) local_index="$local_bam.csi" ;;
+    esac
+    ln -s "$bam_path" "$local_bam"
+    ln -s "$index_path" "$local_index"
+
+    printf '%s\t%s\t%s\t%s\t%s\n' "$sid" "$bam_path" "$index_path" "$local_bam" "$local_index" >> "$normalized_samples"
+    printf '%s\tbam\t%s\n' "$sid" "$bam_path" >> "$input_files"
+    printf '%s\tindex\t%s\n' "$sid" "$index_path" >> "$input_files"
+done < "$raw_samples"
+
+if [ -n "$regions_bed_path" ]; then
+    printf 'flow\tregions_bed\t%s\n' "$regions_bed_path" >> "$input_files"
+fi
+
+sample_count=$(awk 'NR > 1 { c++ } END { print c + 0 }' "$normalized_samples")
+log "validated $sample_count sample(s)"
+
+line_no=0
+while IFS="$tab" read -r sid bam_path index_path local_bam local_index || [ -n "$sid" ]; do
+    line_no=$((line_no + 1))
+    [ "$line_no" -eq 1 ] && continue
+
+    quickcheck_status="$quickcheck_dir/$sid.quickcheck.txt"
+    flagstat_out="$flagstat_dir/$sid.flagstat.txt"
+    stats_out="$stats_dir/$sid.stats.txt"
+    idxstats_out="$idxstats_dir/$sid.idxstats.tsv"
+    coverage_out="$coverage_dir/$sid.coverage.tsv"
+    genome_prefix="$mosdepth_genome_dir/$sid.genome"
+
+    cmd="$(sq "$SAMTOOLS_CMD") samtools quickcheck -v $(sq "$local_bam") && printf 'ok\n' > $(sq "$quickcheck_status")"
+    run_cmd "quickcheck.$sid" "$cmd"
+
+    cmd="$(sq "$SAMTOOLS_CMD") samtools flagstat -@ $(sq "$threads") $(sq "$local_bam") > $(sq "$flagstat_out")"
+    run_cmd "flagstat.$sid" "$cmd"
+
+    cmd="$(sq "$SAMTOOLS_CMD") samtools stats -@ $(sq "$threads") $(sq "$local_bam") > $(sq "$stats_out")"
+    run_cmd "stats.$sid" "$cmd"
+
+    cmd="$(sq "$SAMTOOLS_CMD") samtools idxstats -@ $(sq "$threads") $(sq "$local_bam") > $(sq "$idxstats_out")"
+    run_cmd "idxstats.$sid" "$cmd"
+
+    cmd="$(sq "$SAMTOOLS_CMD") samtools coverage $(sq "$local_bam") > $(sq "$coverage_out")"
+    run_cmd "coverage.$sid" "$cmd"
+
+    cmd="$(sq "$MOSDEPTH_CMD") mosdepth -n $(sq "$genome_prefix") $(sq "$local_bam")"
+    run_cmd "mosdepth_genome.$sid" "$cmd"
+
+    if [ -n "$regions_bed_path" ]; then
+        regions_prefix="$mosdepth_regions_dir/$sid.regions"
+        cmd="$(sq "$MOSDEPTH_CMD") mosdepth -n --by $(sq "$regions_bed_path") --thresholds 1,10,20,30 $(sq "$regions_prefix") $(sq "$local_bam")"
+        run_cmd "mosdepth_regions.$sid" "$cmd"
+    fi
+done < "$normalized_samples"
+
+cmd="$(sq "$MULTIQC_CMD") multiqc $(sq "$results_dir") --outdir $(sq "$reports_dir") --data-format json --force"
+run_cmd "multiqc" "$cmd"
+
+{
+    printf 'sample_id\tbam\tindex\tquickcheck\tflagstat\tstats\tidxstats\tcoverage\tmosdepth_genome_summary\tmosdepth_regions_summary\n'
+    line_no=0
+    while IFS="$tab" read -r sid bam_path index_path local_bam local_index || [ -n "$sid" ]; do
+        line_no=$((line_no + 1))
+        [ "$line_no" -eq 1 ] && continue
+        regions_summary=""
+        if [ -n "$regions_bed_path" ]; then
+            regions_summary="$mosdepth_regions_dir/$sid.regions.mosdepth.summary.txt"
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$sid" \
+            "$bam_path" \
+            "$index_path" \
+            "$quickcheck_dir/$sid.quickcheck.txt" \
+            "$flagstat_dir/$sid.flagstat.txt" \
+            "$stats_dir/$sid.stats.txt" \
+            "$idxstats_dir/$sid.idxstats.tsv" \
+            "$coverage_dir/$sid.coverage.tsv" \
+            "$mosdepth_genome_dir/$sid.genome.mosdepth.summary.txt" \
+            "$regions_summary"
+    done < "$normalized_samples"
+} > "$summary_file"
+
+cat > "$methods_file" <<EOF
+bam-qc-flow $FLOW_VERSION performs a fixed quality-control path for coordinate-sorted, indexed short-read BAM files.
+
+Inputs were validated and normalized into 00_inputs/samples.normalized.tsv. BAM and index files were linked under 02_intermediate/bam_links/ so tools that expect adjacent BAM indexes can use the declared index without modifying inputs.
+
+Each sample was checked with taf-samtools 1.23.1-r1 using samtools quickcheck, flagstat, stats, idxstats, and coverage. Genome-level coverage summaries were computed with taf-mosdepth 0.3.14-r1 using mosdepth -n, which avoids default per-base depth output. When --regions-bed is supplied, mosdepth also runs with --by and thresholds 1,10,20,30 for target-level summaries.
+
+MultiQC 1.35-r2 summarizes outputs under 03_results into 04_reports/multiqc_report.html and 04_reports/multiqc_data/.
+
+This r1 release does not sort BAMs, create indexes, process CRAM, mark duplicates, run BQSR, call variants, run Picard metrics, manage capture kit interval logic, or emit per-base depth by default.
+EOF
+
+samples_json="$intermediate_dir/samples.json"
+awk -F '\t' '
+    function esc(s) {
+        bs = sprintf("%c", 92)
+        dq = sprintf("%c", 34)
+        tabc = sprintf("%c", 9)
+        cr = sprintf("%c", 13)
+        out = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c == bs) {
+                out = out bs bs
+            } else if (c == dq) {
+                out = out bs dq
+            } else if (c == tabc) {
+                out = out bs "t"
+            } else if (c == cr) {
+                out = out bs "r"
+            } else {
+                out = out c
+            }
+        }
+        return out
+    }
+    NR == 1 { next }
+    {
+        if (count > 0) printf(",\n")
+        printf("    {\"sample_id\":\"%s\",\"bam\":\"%s\",\"index\":\"%s\",\"local_bam\":\"%s\",\"local_index\":\"%s\"}", esc($1), esc($2), esc($3), esc($4), esc($5))
+        count++
+    }
+    END { printf("\n") }
+' "$normalized_samples" > "$samples_json"
+
+finished_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+{
+    printf '{\n'
+    printf '  "flow": {"name": "bam-qc-flow", "version": "0.1.0-r1"},\n'
+    printf '  "started_at": %s,\n' "$(json_string "$started_at")"
+    printf '  "finished_at": %s,\n' "$(json_string "$finished_at")"
+    printf '  "parameters": {\n'
+    printf '    "outdir": %s,\n' "$(json_string "$outdir")"
+    printf '    "threads": %s,\n' "$(json_string "$threads")"
+    printf '    "regions_bed": %s,\n' "$(json_string "$regions_bed_path")"
+    printf '    "keep_intermediate": %s\n' "$(json_string "$keep_intermediate_flag")"
+    printf '  },\n'
+    printf '  "dependencies": [\n'
+    printf '    {"name": "taf-samtools", "version": "1.23.1-r1"},\n'
+    printf '    {"name": "taf-mosdepth", "version": "0.3.14-r1"},\n'
+    printf '    {"name": "taf-multiqc", "version": "1.35-r2"}\n'
+    printf '  ],\n'
+    printf '  "samples": [\n'
+    cat "$samples_json"
+    printf '  ],\n'
+    printf '  "outputs": {\n'
+    printf '    "normalized_samples": %s,\n' "$(json_string "$normalized_samples")"
+    printf '    "input_files": %s,\n' "$(json_string "$input_files")"
+    printf '    "samtools_dir": %s,\n' "$(json_string "$samtools_dir")"
+    printf '    "mosdepth_dir": %s,\n' "$(json_string "$mosdepth_dir")"
+    printf '    "multiqc_report": %s,\n' "$(json_string "$reports_dir/multiqc_report.html")"
+    printf '    "multiqc_data": %s,\n' "$(json_string "$reports_dir/multiqc_data")"
+    printf '    "flow_summary": %s,\n' "$(json_string "$summary_file")"
+    printf '    "commands": %s,\n' "$(json_string "$commands_file")"
+    printf '    "versions": %s,\n' "$(json_string "$versions_file")"
+    printf '    "methods": %s\n' "$(json_string "$methods_file")"
+    printf '  }\n'
+    printf '}\n'
+} > "$manifest_file"
+
+if [ "$keep_intermediate_flag" != "true" ]; then
+    rm -f "$samples_json" "$raw_samples"
+fi
+
+log "completed bam-qc-flow $FLOW_VERSION"
+printf 'bam-qc-flow complete: %s\n' "$outdir"
