@@ -2,20 +2,21 @@
 
 `taf-bam-qc-flow` is a foundation TAFFISH flow for quality-control assessment
 of already aligned, coordinate-sorted, indexed BAM files. It runs Samtools
-integrity and alignment statistics, mosdepth coverage summaries, and MultiQC
-aggregation without modifying the input BAMs.
+integrity and alignment statistics, mosdepth coverage summaries, MultiQC
+aggregation, and a TAFFISH standalone HTML report without modifying the input
+BAMs.
 
 Package identity:
 
 - name: `bam-qc-flow`
 - command: `taf-bam-qc-flow`
 - kind: `flow`
-- version: `0.1.0-r1`
+- version: `0.2.0-r1`
 - license: Apache-2.0
 
 ## Scope
 
-r1 supports:
+This release supports:
 
 - coordinate-sorted BAM inputs
 - single-sample `--bam` mode
@@ -29,11 +30,16 @@ r1 supports:
 - mosdepth genome-level summary with `-n`
 - optional `--regions-bed` target / panel / exome coverage summaries
 - MultiQC report generation
+- standalone `04_reports/bam_qc_report.html` based on the TAFFISH flow-report
+  template contract
+- embedded native MultiQC payload inside the standalone HTML report
+- advanced child-tool passthrough via empty `@...-step:` argument domains
 - fixed output tree under `<outdir>/`
 - provenance files: `commands.sh`, `versions.tsv`, `methods.txt`,
-  `flow_summary.tsv`, and `run.manifest.json`
+  `flow_summary.tsv`, `quality_gates.tsv`, `module_status.tsv`,
+  `report.manifest.json`, and `run.manifest.json`
 
-r1 does not sort BAMs, create indexes, process CRAM, mark duplicates, run BQSR,
+It does not sort BAMs, create indexes, process CRAM, mark duplicates, run BQSR,
 call variants, run Picard insert-size or alignment metrics, manage complex
 capture-kit intervals, or emit per-base depth by default.
 
@@ -44,15 +50,15 @@ The flow depends only on version-pinned TAFFISH tool apps for biological work:
 | Dependency | Version | Role |
 | --- | --- | --- |
 | `taf-samtools` | `1.23.1-r1` | BAM integrity and alignment statistics |
-| `taf-mosdepth` | `0.3.14-r1` | genome and optional region coverage summary |
-| `taf-multiqc` | `1.35-r2` | final report aggregation |
+| `taf-mosdepth` | `0.3.14-r2` | genome and optional region coverage summary |
+| `taf-multiqc` | `1.35-r2` | native report aggregation |
 
-The script also uses ordinary shell utilities (`sh`, `awk`, `sed`, `date`,
-`dirname`, `mkdir`, `ln`, and `chmod`) for validation, tabular bookkeeping,
-symlink setup, and provenance. It does not call host-installed `samtools`,
-`mosdepth`, or `multiqc`.
+The script also uses ordinary shell utilities (`awk`, `sed`, `date`, `dirname`,
+`mkdir`, `ln`, `wc`, `grep`, `cat`, and `rm`) for validation, tabular
+bookkeeping, symlink setup, and provenance. It does not call host-installed
+`samtools`, `mosdepth`, or `multiqc`.
 
-`taf-mosdepth 0.3.14-r1` is a native `linux/amd64` container app. Its own
+`taf-mosdepth 0.3.14-r2` is a native `linux/amd64` container app. Its own
 wrapper requests `--platform linux/amd64` for Docker and Podman, so this flow
 does not add another platform flag. On arm64 hosts this means amd64 emulation,
 not native arm64 mosdepth execution.
@@ -88,6 +94,24 @@ taf-bam-qc-flow \
   --threads 8
 ```
 
+Advanced child-tool passthrough:
+
+```sh
+taf-bam-qc-flow \
+  --samples samples.tsv \
+  --regions-bed targets.bed \
+  @mosdepth-genome-step: --fast-mode @: \
+  @multiqc-step: --title BAM_QC @: \
+  --outdir bam-qc-out
+```
+
+The advanced `@...-step:` domains are empty by default. They are intended for
+rare cases where a user needs to pass a native option directly to one child
+tool without forcing the flow to expose every upstream flag as a normal flow
+parameter. Because these domains are raw argument append slots, prefer
+shell-token-safe values such as `--title BAM_QC` instead of a title containing
+spaces.
+
 ## Sample Table
 
 `samples.tsv` must be tab-delimited with exactly this header:
@@ -121,7 +145,8 @@ Required input/output:
 - `--bam PATH`: single-sample BAM.
 - `--index PATH`: optional single-sample BAM index.
 - `--sample NAME`: sample name for `--bam` mode.
-- `--outdir PATH`: output directory; r1 refuses to run if it already exists.
+- `--outdir PATH`: output directory; the flow refuses to run if it already
+  exists.
 
 Common controls:
 
@@ -130,6 +155,17 @@ Common controls:
 - `--regions-bed PATH`: optional BED file for mosdepth region and threshold
   summaries.
 - `--keep-intermediate`: keep internal helper JSON under `02_intermediate/`.
+
+Advanced passthrough domains:
+
+- `@samtools-quickcheck-step: ... @:`
+- `@samtools-flagstat-step: ... @:`
+- `@samtools-stats-step: ... @:`
+- `@samtools-idxstats-step: ... @:`
+- `@samtools-coverage-step: ... @:`
+- `@mosdepth-genome-step: ... @:`
+- `@mosdepth-regions-step: ... @:`
+- `@multiqc-step: ... @:`
 
 ## Outputs
 
@@ -156,55 +192,67 @@ All flow-created outputs are written under `<outdir>/`:
       genome/
       regions/
   04_reports/
+    bam_qc_report.html
     multiqc_report.html
-    multiqc_data/
+    multiqc_report_data/
     flow_summary.tsv
+    quality_gates.tsv
+    module_status.tsv
+    html_reports.tsv
+    embedded_html_reports.tsv
+    report_files.tsv
+    report.manifest.json
     versions.tsv
     commands.sh
     methods.txt
   run.manifest.json
 ```
 
-Key files:
-
-- `04_reports/multiqc_report.html`: the main report to open first.
-- `04_reports/flow_summary.tsv`: per-sample paths to primary outputs.
-- `03_results/samtools/*/`: Samtools text/TSV metrics for each sample.
-- `03_results/mosdepth/genome/`: mosdepth genome summaries and distributions.
-- `03_results/mosdepth/regions/`: region and threshold outputs when
-  `--regions-bed` is supplied.
-- `04_reports/commands.sh`: exact commands executed by the flow.
-- `04_reports/versions.tsv`: flow and dependency version pins.
-- `run.manifest.json`: machine-readable parameters, dependencies, samples, and
-  key output paths.
+Open `04_reports/bam_qc_report.html` first. It is a single-file standalone
+report with the TAFFISH logo, bilingual text, quality-gate summaries, key
+tables, provenance links, and an embedded native MultiQC subreport. The original
+`04_reports/multiqc_report.html` and its companion `04_reports/multiqc_report_data/`
+directory remain beside it for audit and troubleshooting.
 
 `02_intermediate/bam_links/` contains symlinks to the declared BAM and index
 files. This keeps inputs untouched while allowing tools that expect adjacent
 BAM indexes to use a samples-table index path reliably.
 
-## Data Flow
+## Biological and Technical Interpretation
 
-1. Validate command-line inputs and normalize the sample table.
-2. Resolve or infer BAM indexes and create `<outdir>/02_intermediate/bam_links/`.
-3. Run `taf-samtools-v1.23.1-r1 samtools quickcheck`.
-4. Run Samtools `flagstat`, `stats`, `idxstats`, and `coverage`.
-5. Run `taf-mosdepth-v0.3.14-r1 mosdepth -n` for genome summaries.
-6. If `--regions-bed` is set, run mosdepth with `--by` and thresholds
-   `1,10,20,30`.
-7. Run `taf-multiqc-v1.35-r2 multiqc` on `03_results/`.
-8. Write reports and provenance files.
+This flow checks whether aligned BAMs are technically plausible for downstream
+work. Samtools quickcheck catches truncated or obviously invalid BAMs. Flagstat
+and stats summarize read categories, mapped read fractions, pairing behavior,
+duplicates, secondary and supplementary alignments, insert-size hints, and
+other alignment-level signals. Idxstats and coverage help detect unexpected
+reference-contig usage or broad coverage anomalies. Mosdepth adds compact
+genome-level and optional interval-level coverage evidence.
 
-## Resource Notes
+The results are QC evidence, not a biological conclusion. Whether a BAM is
+acceptable depends on the assay, organism, library type, read length, expected
+depth, target-capture design, and downstream question.
 
-Small test: 2 CPU, 4 GB RAM, and less than 1 GB extra disk.
+## Testing
 
-Typical run: 4-8 CPU, 8-16 GB RAM. WGS-sized BAMs are usually limited by BAM
-read time and storage I/O rather than CPU alone.
+The smoke test builds the flow, prepares a tiny indexed BAM from the bundled
+SAM fixture, runs the real flow target, checks the standalone report and
+provenance outputs, and verifies advanced `@...-step:` passthrough does not
+break execution:
 
-Disk output is usually far smaller than the BAM itself because r1 uses
-`mosdepth -n` and does not emit per-base depth by default. Region mode adds
-compressed region and threshold outputs whose size scales with the BED file and
-sample count.
+```sh
+cd repos/apps/bio/flows/bam-qc-flow
+tests/smoke.sh
+```
+
+A local visual run can be generated with:
+
+```sh
+cd repos/apps/bio/flows/bam-qc-flow
+tests/test-real-run.sh
+```
+
+That script writes `tests/test-real-run-out/`, which is ignored by git and can
+be opened locally for report review.
 
 ## Troubleshooting
 
@@ -212,21 +260,9 @@ If the flow stops early, check `01_logs/flow.log` first and then the matching
 file under `01_logs/steps/`. Step names include `quickcheck.<sample_id>`,
 `flagstat.<sample_id>`, `mosdepth_genome.<sample_id>`, and `multiqc`.
 
-If a dependency wrapper such as `taf-samtools-v1.23.1-r1` is missing, install or
-expose the dependency app before running the flow. If `<outdir>` already exists,
-choose a new output directory; r1 does not implement `--resume` or `--force`.
+If `<outdir>` already exists, choose a new output directory. This release does
+not implement `--resume` or `--force`.
 
 If mosdepth fails with an index-related message, confirm that the BAM and the
 declared index match. The flow can link an index from another path, but it does
-not create or repair BAM indexes.
-
-## Smoke Test
-
-`tests/smoke.sh` builds the flow, creates a tiny sorted and indexed BAM from
-`testdata/tiny.sam` using `taf-samtools`, then runs the flow with a tiny BED
-target. It checks help, dependency versions, Samtools outputs, mosdepth genome
-and region outputs, MultiQC output, provenance files, JSON manifest validity,
-and current directory cleanliness. It is a packaging and integration smoke
-test, not a full scientific validation of BAM quality metrics. The smoke
-respects an existing `TAFFISH_CONTAINER_BACKEND` and otherwise defaults to
-Podman.
+not rebuild an incorrect index.

@@ -1,7 +1,7 @@
 [package]
 name = "bam-qc-flow"
 kind = "flow"
-version = "0.1.0"
+version = "0.2.0"
 release = 1
 license = "Apache-2.0"
 main = "src/main.taf"
@@ -20,17 +20,17 @@ command_mode = false
 domain = "bio"
 categories = ["bam", "alignment", "quality-control", "coverage", "workflow"]
 keywords = ["bam-qc-flow", "BAM", "samtools", "mosdepth", "multiqc", "coverage", "flagstat", "idxstats", "alignment-qc"]
-description = "Foundation TAFFISH flow for QC of pre-sorted, indexed BAM files with Samtools, mosdepth, and MultiQC."
+description = "Foundation TAFFISH flow for QC of pre-sorted, indexed BAM files with Samtools, mosdepth, MultiQC, step-scoped advanced arguments, and a standalone HTML report."
 
 [upstream]
 name = "bam-qc-flow"
 type = "taffish-flow"
 homepage = "https://github.com/taffish/bam-qc-flow"
-version = "0.1.0"
+version = "0.2.0"
 license = "Apache-2.0"
-description = "TAFFISH-maintained BAM quality-control flow composed from version-pinned TAFFISH tool apps."
+description = "TAFFISH-maintained BAM quality-control flow composed from version-pinned TAFFISH tool apps, with advanced child-tool passthrough and standalone reporting."
 
 [dependencies]
 taf-samtools = "1.23.1-r1"
-taf-mosdepth = "0.3.14-r1"
+taf-mosdepth = "0.3.14-r2"
 taf-multiqc = "1.35-r2"

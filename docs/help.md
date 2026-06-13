@@ -1,97 +1,99 @@
-bam-qc-flow 0.1.0-r1
+bam-qc-flow 0.2.0-r1
 
-Purpose:
-  Standard quality-control flow for coordinate-sorted, indexed BAM files after
-  alignment. r1 validates inputs, runs Samtools quickcheck/flagstat/stats/
-  idxstats/coverage, computes mosdepth coverage summaries, creates a MultiQC
-  report, and records provenance.
+Quality-control flow for already aligned, coordinate-sorted, indexed BAM
+files. The flow runs Samtools integrity/alignment metrics, mosdepth coverage
+summaries, MultiQC aggregation, and a TAFFISH standalone HTML report.
 
 Usage:
   taf-bam-qc-flow --samples samples.tsv --outdir bam-qc-out [options]
+  taf-bam-qc-flow --bam sample.sorted.bam --sample sample1 --outdir bam-qc-out [options]
 
+Required input modes:
+  --samples PATH
+      Multi-sample tab-delimited table with header:
+      sample_id<TAB>bam<TAB>index
+
+  --bam PATH
+      Single-sample BAM. Use with --sample and optional --index.
+
+  --sample NAME
+      Sample identifier for --bam mode. Allowed characters:
+      letters, digits, dot, underscore, and dash.
+
+Output:
+  --outdir, -o PATH
+      Output directory. It must not already exist.
+
+Common options:
+  --index PATH
+      Optional BAM index for --bam mode. If omitted, the flow searches for
+      BAM.bai, BAM-without-.bam.bai, BAM.csi, or BAM-without-.bam.csi.
+
+  --regions-bed PATH
+      Optional BED file for mosdepth region and threshold summaries.
+
+  --threads, -t N
+      Threads for Samtools subcommands that support -@. Default: 1.
+
+  --keep-intermediate
+      Keep internal helper JSON files under 02_intermediate/.
+
+Advanced child-tool passthrough:
+  @samtools-quickcheck-step: ... @:
+  @samtools-flagstat-step: ... @:
+  @samtools-stats-step: ... @:
+  @samtools-idxstats-step: ... @:
+  @samtools-coverage-step: ... @:
+  @mosdepth-genome-step: ... @:
+  @mosdepth-regions-step: ... @:
+  @multiqc-step: ... @:
+
+These domains are empty by default. Use them only when a native Samtools,
+mosdepth, or MultiQC option is needed and the flow-level interface does not
+expose that option directly. Normal users do not need them. Prefer
+shell-token-safe values such as BAM_QC instead of a title containing spaces.
+
+Examples:
   taf-bam-qc-flow \
     --bam sample.sorted.bam \
     --sample sample1 \
     --outdir bam-qc-out \
-    [options]
+    --threads 4
 
-Required input:
-  --samples PATH
-      Tab-delimited sample table with columns: sample_id, bam, index.
-      Use either --samples or --bam/--index/--sample.
+  taf-bam-qc-flow \
+    --samples samples.tsv \
+    --regions-bed targets.bed \
+    --outdir bam-qc-out \
+    --threads 8
 
-  --bam PATH
-      Single-sample coordinate-sorted BAM. Requires --sample.
+  taf-bam-qc-flow \
+    --samples samples.tsv \
+    @mosdepth-genome-step: --fast-mode @: \
+    @multiqc-step: --title BAM_QC @: \
+    --outdir bam-qc-out
 
-  --index PATH
-      Optional single-sample BAM index. If omitted, the flow tries adjacent
-      .bai and .csi paths.
+Main outputs:
+  04_reports/bam_qc_report.html
+      Standalone TAFFISH report. This is the file to open first.
 
-  --sample NAME
-      Sample name for --bam mode. Allowed characters are letters, digits, dot,
-      underscore, and dash.
+  04_reports/multiqc_report.html
+      Native MultiQC report, also embedded inside bam_qc_report.html.
 
-  --outdir PATH, -o PATH
-      Output directory. r1 refuses to run if PATH already exists.
+  04_reports/flow_summary.tsv
+      Per-sample index of Samtools and mosdepth outputs.
 
-Common options:
-  --threads N, -t N
-      Threads passed to Samtools subcommands that support -@. Default: 1.
+  04_reports/quality_gates.tsv
+  04_reports/module_status.tsv
+  04_reports/report.manifest.json
+  04_reports/commands.sh
+  04_reports/versions.tsv
+  run.manifest.json
+      Machine-readable QC, report, and provenance files.
 
-  --regions-bed PATH
-      Optional BED file for target, exome, or panel coverage summaries with
-      mosdepth --by and thresholds 1,10,20,30.
+Scope boundaries:
+  This flow does not sort BAMs, create indexes, process CRAM, mark duplicates,
+  run BQSR, call variants, run Picard metrics, manage complex capture-kit
+  interval logic, or emit per-base depth by default.
 
-  --keep-intermediate
-      Keep internal helper JSON under 02_intermediate/.
-
-Sample table format:
-  sample_id<TAB>bam<TAB>index
-  S1<TAB>data/S1.sorted.bam<TAB>data/S1.sorted.bam.bai
-  S2<TAB>data/S2.sorted.bam<TAB>
-
-Rules:
-  sample_id is required and unique.
-  sample_id may contain only letters, digits, dot, underscore, and dash.
-  bam is required.
-  index may be empty; empty index paths are inferred from adjacent .bai or .csi.
-  Relative BAM and index paths in samples.tsv are resolved from the samples.tsv
-  directory.
-  BAM and index files must already exist and be readable.
-  BAMs must already be coordinate-sorted and indexed.
-
-Output tree:
-  <outdir>/00_inputs/
-  <outdir>/01_logs/
-  <outdir>/02_intermediate/bam_links/
-  <outdir>/03_results/samtools/quickcheck/
-  <outdir>/03_results/samtools/flagstat/
-  <outdir>/03_results/samtools/stats/
-  <outdir>/03_results/samtools/idxstats/
-  <outdir>/03_results/samtools/coverage/
-  <outdir>/03_results/mosdepth/genome/
-  <outdir>/03_results/mosdepth/regions/
-  <outdir>/04_reports/
-  <outdir>/run.manifest.json
-
-Primary reports:
-  <outdir>/04_reports/multiqc_report.html
-  <outdir>/04_reports/flow_summary.tsv
-  <outdir>/04_reports/versions.tsv
-  <outdir>/04_reports/commands.sh
-  <outdir>/04_reports/methods.txt
-
-Dependencies:
-  taf-samtools 1.23.1-r1
-  taf-mosdepth 0.3.14-r1
-  taf-multiqc 1.35-r2
-
-Boundaries:
-  r1 does not sort BAMs, create BAM indexes, process CRAM, mark duplicates, run
-  BQSR, call variants, run Picard metrics, manage capture-kit interval logic,
-  or emit per-base depth by default.
-
-Wrapper options:
-  -h, --help       Show this help.
-  -v, --version    Show package and command version.
-  --compile        Print generated shell code instead of running it.
+More information:
+  README: https://github.com/taffish/bam-qc-flow

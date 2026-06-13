@@ -26,13 +26,9 @@ if ! command -v taffish >/dev/null 2>&1; then
     exit 127
 fi
 
-for dep in \
-    taf-samtools-v1.23.1-r1 \
-    taf-mosdepth-v0.3.14-r1 \
-    taf-multiqc-v1.35-r2
-do
-    if ! command -v "$dep" >/dev/null 2>&1; then
-        echo "smoke: dependency wrapper not found in PATH: $dep" >&2
+for dep_cmd in taf-samtools-v1.23.1-r1 taf-mosdepth-v0.3.14-r2 taf-multiqc-v1.35-r2; do
+    if ! command -v "$dep_cmd" >/dev/null 2>&1; then
+        echo "smoke: dependency wrapper not found in PATH: $dep_cmd" >&2
         exit 127
     fi
 done
@@ -71,27 +67,31 @@ taf check
 echo "[SMOKE] taf build"
 taf build
 
-flow_cmd="$project_dir/target/taf-bam-qc-flow-v0.1.0-r1"
+flow_cmd="$project_dir/target/taf-bam-qc-flow-v0.2.0-r1"
 if [ ! -x "$flow_cmd" ]; then
     echo "smoke: built flow command is missing or not executable: $flow_cmd" >&2
     exit 1
 fi
 
 echo "[SMOKE] help and version"
-"$flow_cmd" --help >/dev/null
+"$flow_cmd" --help | grep -F 'bam-qc-flow 0.2.0-r1' >/dev/null
+"$flow_cmd" --help | grep -F '@mosdepth-genome-step:' >/dev/null
 "$flow_cmd" --version >/dev/null
 
-echo "[SMOKE] dependency versions"
-taf-samtools-v1.23.1-r1 samtools --version 2>&1 | grep -F 'samtools 1.23.1' >/dev/null
-taf-mosdepth-v0.3.14-r1 mosdepth --version 2>&1 | grep -Fx 'mosdepth 0.3.14' >/dev/null
-taf-multiqc-v1.35-r2 multiqc --version 2>&1 | grep -F '1.35' >/dev/null
-
-echo "[SMOKE] bam-qc-flow --samples --regions-bed"
+echo "[SMOKE] bam-qc-flow --samples --regions-bed with advanced step args"
 (
     cd "$run_dir"
     "$flow_cmd" \
         --samples "$fixture_dir/samples.tsv" \
         --regions-bed "$fixture_dir/targets.bed" \
+        @samtools-quickcheck-step: -v @: \
+        @samtools-flagstat-step: -@ 1 @: \
+        @samtools-stats-step: -@ 1 @: \
+        @samtools-idxstats-step: -@ 1 @: \
+        @samtools-coverage-step: -A @: \
+        @mosdepth-genome-step: --fast-mode @: \
+        @mosdepth-regions-step: --mapq 0 @: \
+        @multiqc-step: --title BAM_QC_Smoke @: \
         --outdir smoke-out \
         --threads 1
 )
@@ -113,22 +113,67 @@ test -s "$out/03_results/mosdepth/genome/tiny.genome.mosdepth.global.dist.txt"
 test -s "$out/03_results/mosdepth/regions/tiny.regions.mosdepth.summary.txt"
 test -s "$out/03_results/mosdepth/regions/tiny.regions.regions.bed.gz"
 test -s "$out/03_results/mosdepth/regions/tiny.regions.thresholds.bed.gz"
+test -s "$out/04_reports/bam_qc_report.html"
 test -s "$out/04_reports/multiqc_report.html"
-test -s "$out/04_reports/multiqc_data/multiqc_data.json"
+test -s "$out/04_reports/multiqc_report_data/multiqc_data.json"
 test -s "$out/04_reports/flow_summary.tsv"
+test -s "$out/04_reports/quality_gates.tsv"
+test -s "$out/04_reports/module_status.tsv"
+test -s "$out/04_reports/html_reports.tsv"
+test -s "$out/04_reports/embedded_html_reports.tsv"
+test -s "$out/04_reports/report_files.tsv"
+test -s "$out/04_reports/report.manifest.json"
 test -s "$out/04_reports/versions.tsv"
 test -s "$out/04_reports/commands.sh"
 test -s "$out/04_reports/methods.txt"
 test -s "$out/run.manifest.json"
 
 grep -F 'taf-samtools-v1.23.1-r1' "$out/04_reports/commands.sh" >/dev/null
-grep -F 'taf-mosdepth-v0.3.14-r1' "$out/04_reports/commands.sh" >/dev/null
+grep -F 'taf-mosdepth-v0.3.14-r2' "$out/04_reports/commands.sh" >/dev/null
 grep -F 'taf-multiqc-v1.35-r2' "$out/04_reports/commands.sh" >/dev/null
-grep -F 'taf-mosdepth	0.3.14-r1' "$out/04_reports/versions.tsv" >/dev/null
+grep -F -- '--fast-mode' "$out/04_reports/commands.sh" >/dev/null
+grep -F -- '--mapq 0' "$out/04_reports/commands.sh" >/dev/null
+grep -F 'taf-mosdepth	0.3.14-r2' "$out/04_reports/versions.tsv" >/dev/null
+grep -F 'taffish-flow-report	0.1.0' "$out/04_reports/versions.tsv" >/dev/null
+grep -F 'taffish-flow-report' "$out/04_reports/bam_qc_report.html" >/dev/null
+grep -F 'embedded-subreports-data' "$out/04_reports/bam_qc_report.html" >/dev/null
+grep -F 'data:image/png;base64,' "$out/04_reports/bam_qc_report.html" >/dev/null
+grep -F 'multiqc	MultiQC' "$out/04_reports/embedded_html_reports.tsv" >/dev/null
 grep -F '"name": "bam-qc-flow"' "$out/run.manifest.json" >/dev/null
+grep -F '"samtools_coverage_step": "-A"' "$out/run.manifest.json" >/dev/null
 grep -F '"regions_bed": "' "$out/run.manifest.json" >/dev/null
+grep -F '"template": {"name": "taffish-flow-report"' "$out/04_reports/report.manifest.json" >/dev/null
+
+echo "[SMOKE] existing outdir is refused"
+if (
+    cd "$run_dir"
+    "$flow_cmd" \
+        --samples "$fixture_dir/samples.tsv" \
+        --outdir smoke-out \
+        --threads 1
+) >/dev/null 2>&1; then
+    echo "smoke: existing outdir was not refused" >&2
+    exit 1
+fi
+
 if command -v python3 >/dev/null 2>&1; then
     python3 -m json.tool "$out/run.manifest.json" >/dev/null
+    python3 -m json.tool "$out/04_reports/report.manifest.json" >/dev/null
+    python3 - "$out/04_reports/bam_qc_report.html" <<'PY'
+import json
+import base64
+import re
+import sys
+html = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'<script type="application/json" id="embedded-subreports-data">\s*(.*?)\s*</script>', html, re.S)
+assert m, "missing embedded subreport payload"
+data = json.loads(m.group(1))
+assert data["reports"], "empty embedded reports"
+assert data["reports"][0]["id"] == "multiqc"
+native = base64.b64decode(data["reports"][0]["htmlBase64"]).decode("utf-8")
+assert "<!DOCTYPE html" in native or "<!doctype html" in native
+assert "MultiQC Report" in native
+PY
 fi
 
 stray=$(find "$run_dir" -mindepth 1 -maxdepth 1 ! -name smoke-out -print)
